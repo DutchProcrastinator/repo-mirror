@@ -1,5 +1,5 @@
 # Handoff
 
-Status: on GitHub (public, `main`). Tested against a fake API only, never run against the real GitLab.
+Status: on GitHub (public, `main`) and running daily. First real run on 2027-01-01 mirrored all public repositories to GitLab.
 
-Next: see `TASKS.md`.
+The GitLab token expires; a reminder is scheduled for 2027-12-15.
