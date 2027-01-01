@@ -12,6 +12,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "mirror.py"
+# Distinctive values, so the tests can tell whether the output gives them away.
+ACCOUNT = "mirroraccount"
+TOKEN = "secret-token-value"
 
 
 def git(*args, cwd=None):
@@ -43,7 +46,9 @@ class Fake(BaseHTTPRequestHandler):
         if provider == "github":
             return self.reply(state["source"])
         if rest == "user":
-            return self.reply({"login": "user", "username": "user"})
+            if state.get("reject_token"):
+                return self.reply({"message": "401 Unauthorized"}, 401)
+            return self.reply({"login": ACCOUNT, "username": ACCOUNT})
         if rest.endswith("/protected_branches"):
             return self.reply([])
         if self.command == "POST":
@@ -85,11 +90,11 @@ class MirrorTest(unittest.TestCase):
     def commit(self, message):
         git("commit", "--quiet", "--allow-empty", "-m", message, cwd=self.work)
 
-    def run_mirror(self):
+    def run_mirror(self, skip=""):
         url = f"http://127.0.0.1:{self.server.server_port}"
         env = dict(os.environ, MIRROR_OWNER="user", GITHUB_API_URL=f"{url}/github",
                    GITLAB_API=f"{url}/gitlab",
-                   GITLAB_TOKEN="test", GITHUB_TOKEN="", MIRROR_SKIP="")
+                   GITLAB_TOKEN=TOKEN, GITHUB_TOKEN="", MIRROR_SKIP=skip)
         return subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
 
     def refs(self, path):
@@ -138,6 +143,52 @@ class MirrorTest(unittest.TestCase):
         result = self.run_mirror()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.server.state["gitlab"], {})
+
+    def add_source(self, name, clone_url):
+        first = self.server.state["source"][0]
+        self.server.state["source"].append(dict(first, name=name, clone_url=str(clone_url),
+                                                html_url=f"https://example.com/user/{name}"))
+
+    def assert_not_revealed(self, result):
+        output = result.stdout + result.stderr
+        for value in (ACCOUNT, TOKEN):
+            self.assertNotIn(value, output)
+
+    def test_rejected_push_fails_the_run_without_stopping_the_others(self):
+        bare = self.root / "gitlab" / "demo.git"
+        git("init", "--quiet", "--bare", "-b", "main", str(bare))
+        hook = bare / "hooks" / "pre-receive"
+        # The message names the account, as a real server's rejection can.
+        hook.write_text(f"#!/bin/sh\necho 'denied for {ACCOUNT}' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        self.server.state["gitlab"]["demo"] = {"description": "Mirror of https://example.com/user/demo",
+                                               "http_url_to_repo": str(bare)}
+        self.add_source("other", self.work)
+
+        result = self.run_mirror()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("demo -> GitLab: git push failed", result.stdout)
+        self.assertIn("other -> GitLab: ok", result.stdout)
+        self.assertEqual(self.refs(self.root / "gitlab" / "other.git"), self.refs(self.work))
+        self.assert_not_revealed(result)
+
+    def test_skipped_and_empty_repositories_are_not_mirrored(self):
+        empty = self.root / "empty"
+        git("init", "--quiet", "-b", "main", str(empty))
+        self.add_source("empty", empty)
+
+        result = self.run_mirror(skip="unrelated demo")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("empty: empty, skipping", result.stdout)
+        self.assertEqual(self.server.state["gitlab"], {})
+
+    def test_failed_sign_in_fails_the_run(self):
+        self.server.state["reject_token"] = True
+        result = self.run_mirror()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("GitLab: cannot sign in: GET failed with HTTP 401", result.stdout)
+        self.assertEqual(self.server.state["gitlab"], {})
+        self.assert_not_revealed(result)
 
 
 if __name__ == "__main__":
