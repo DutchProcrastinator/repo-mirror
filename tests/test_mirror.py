@@ -1,0 +1,132 @@
+"""Run mirror.py against a fake GitHub/GitLab API and local bare repositories."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parent.parent / "mirror.py"
+
+
+def git(*args, cwd=None):
+    command = ["git", "-c", "user.name=user", "-c", "user.email=user@example.com", *args]
+    return subprocess.run(command, cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+class Fake(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, data, status=200):
+        self.send_response(status)
+        self.end_headers()
+        self.wfile.write(json.dumps(data).encode())
+
+    def handle_any(self):
+        state = self.server.state
+        length = int(self.headers.get("Content-Length") or 0)
+        data = json.loads(self.rfile.read(length)) if length else {}
+        path = urllib.parse.unquote(self.path.split("?")[0])
+        provider, _, rest = path.lstrip("/").partition("/")
+        if provider == "github":
+            return self.reply(state["source"])
+        if rest == "user":
+            return self.reply({"login": "user", "username": "user"})
+        if rest.endswith("/protected_branches"):
+            return self.reply([])
+        if self.command == "POST":
+            bare = state["root"] / provider / f"{data['name']}.git"
+            git("init", "--quiet", "--bare", "-b", "main", str(bare))
+            repo = {"description": data["description"], "clone_url": str(bare), "http_url_to_repo": str(bare)}
+            state[provider][data["name"]] = repo
+            return self.reply(repo, 201)
+        name = rest.rsplit("/", 1)[-1]
+        repo = state[provider].get(name)
+        if repo is None:
+            return self.reply({}, 404)
+        if self.command in ("PATCH", "PUT"):
+            git("symbolic-ref", "HEAD", f"refs/heads/{data['default_branch']}", cwd=repo["clone_url"])
+        return self.reply(repo)
+
+    do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = handle_any
+
+
+class MirrorTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.work = self.root / "work"
+        git("init", "--quiet", "-b", "main", str(self.work))
+        self.commit("one")
+        git("branch", "extra", cwd=self.work)
+        git("tag", "v1", cwd=self.work)
+        source = {"name": "demo", "private": False, "fork": False, "default_branch": "main",
+                  "description": "A demo", "html_url": "https://example.com/user/demo",
+                  "clone_url": str(self.work)}
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        self.server.state = {"root": self.root, "source": [source], "gitlab": {}}
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def commit(self, message):
+        git("commit", "--quiet", "--allow-empty", "-m", message, cwd=self.work)
+
+    def run_mirror(self):
+        url = f"http://127.0.0.1:{self.server.server_port}"
+        env = dict(os.environ, MIRROR_OWNER="user", GITHUB_API_URL=f"{url}/github",
+                   GITLAB_API=f"{url}/gitlab",
+                   GITLAB_TOKEN="test", GITHUB_TOKEN="", MIRROR_SKIP="")
+        return subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
+
+    def refs(self, path):
+        return git("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags", cwd=path)
+
+    def assert_mirrored(self):
+        self.assertEqual(self.refs(self.root / "gitlab" / "demo.git"), self.refs(self.work))
+
+    def test_create_then_follow_rewrites_and_deletions(self):
+        result = self.run_mirror()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_mirrored()
+
+        git("commit", "--quiet", "--amend", "--allow-empty", "-m", "rewritten", cwd=self.work)
+        git("branch", "-D", "extra", cwd=self.work)
+        git("tag", "-d", "v1", cwd=self.work)
+        result = self.run_mirror()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_mirrored()
+
+    def test_renamed_default_branch(self):
+        self.run_mirror()
+        git("branch", "-m", "main", "trunk", cwd=self.work)
+        self.server.state["source"][0]["default_branch"] = "trunk"
+        result = self.run_mirror()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_mirrored()
+
+    def test_leaves_unrelated_repository_alone(self):
+        bare = self.root / "gitlab" / "demo.git"
+        git("init", "--quiet", "--bare", str(bare))
+        self.server.state["gitlab"]["demo"] = {"description": "Something else", "http_url_to_repo": str(bare)}
+        result = self.run_mirror()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(self.refs(bare), "")
+
+    def test_private_and_forks_are_not_mirrored(self):
+        self.server.state["source"][0]["private"] = True
+        self.server.state["source"].append(dict(self.server.state["source"][0], private=False, fork=True))
+        result = self.run_mirror()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.server.state["gitlab"], {})
+
+
+if __name__ == "__main__":
+    unittest.main()
