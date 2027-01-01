@@ -34,6 +34,12 @@ class Fake(BaseHTTPRequestHandler):
         data = json.loads(self.rfile.read(length)) if length else {}
         path = urllib.parse.unquote(self.path.split("?")[0])
         provider, _, rest = path.lstrip("/").partition("/")
+        if state.get("limited"):
+            state["limited"] -= 1
+            self.send_response(429)
+            self.send_header("Retry-After", "0")
+            self.end_headers()
+            return
         if provider == "github":
             return self.reply(state["source"])
         if rest == "user":
@@ -100,6 +106,12 @@ class MirrorTest(unittest.TestCase):
         git("commit", "--quiet", "--amend", "--allow-empty", "-m", "rewritten", cwd=self.work)
         git("branch", "-D", "extra", cwd=self.work)
         git("tag", "-d", "v1", cwd=self.work)
+        result = self.run_mirror()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_mirrored()
+
+    def test_retries_when_rate_limited(self):
+        self.server.state["limited"] = 3
         result = self.run_mirror()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_mirrored()

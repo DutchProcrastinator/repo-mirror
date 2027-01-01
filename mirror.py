@@ -7,12 +7,14 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 MARKER = "Mirror of "
 REFSPECS = ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"]
+ATTEMPTS = 5
 
 
 class HttpError(Exception):
@@ -29,11 +31,17 @@ def request(base, headers, method, path, data=None):
     req.add_header("Content-Type", "application/json")
     for key, value in headers.items():
         req.add_header(key, value)
-    try:
-        with urllib.request.urlopen(req, timeout=60) as response:
-            raw = response.read()
-    except urllib.error.HTTPError as error:
-        raise HttpError(error.code, method, path, error.read().decode(errors="replace"))
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as response:
+                raw = response.read()
+            break
+        except urllib.error.HTTPError as error:
+            if error.code != 429 or attempt == ATTEMPTS:
+                raise HttpError(error.code, method, path, error.read().decode(errors="replace"))
+            # A rate-limited request was not carried out, so any method can be sent again.
+            wait = error.headers.get("Retry-After", "")
+            time.sleep(min(int(wait), 120) if wait.isdigit() else 60)
     return json.loads(raw) if raw else None
 
 
